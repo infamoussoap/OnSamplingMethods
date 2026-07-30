@@ -1,0 +1,6 @@
+{
+  "D": 10,
+  "chains": 10,
+  "draws": 10000,
+  "metric": "unit_e"
+}

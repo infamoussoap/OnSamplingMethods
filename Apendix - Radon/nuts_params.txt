@@ -1,0 +1,25 @@
+Rscript run_radon_nuts.R \
+  --input-dir radon_stan_data \
+  --output-dir radon_nuts_dense \
+  --metric dense_e \
+  --chains 10 \
+  --parallel-chains 4 \
+  --warmup 5000 \
+  --samples 10000 \
+  --adapt-delta 0.9 \
+  --thin 5\
+  --max-treedepth 10
+
+
+python export_radon_nuts.py --output-dir radon_stan_data
+
+Rscript run_radon_nuts.R \
+  --input-dir radon_stan_data \
+  --output-dir radon_nuts_dense \
+  --metric dense_e \
+  --chains 10 \
+  --parallel-chains 4 \
+  --warmup 50 \
+  --samples 100 \
+  --adapt-delta 0.9 \
+  --max-treedepth 10
