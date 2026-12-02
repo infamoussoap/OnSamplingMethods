@@ -11,11 +11,16 @@ matplotlib.use('Agg')
 
 import matplotlib.pyplot as plt
 
-from benchmark import METHODS, TARGETS, jax, lj, np
+from benchmark import CASE_STUDY_METHODS, METHODS, PT_IDENTITY, TARGETS
+from benchmark import jax, lj, np
 from figure3_targets import FourChannelQuartic, gaussian_mixture_2d
 
 
-COLORS = ('#5B41A1', '#B34272', '#007A7D', '#B65415')
+COLORS = dict(zip((*METHODS, *PT_IDENTITY),
+                  ('#5B41A1', '#B34272', '#007A7D', '#B65415',
+                   '#4777BB', '#637528')))
+COLORS.update(zip(CASE_STUDY_METHODS[2:],
+                  ('#007A7D', '#2873B8', '#B65415', '#4B782A')))
 NAMES = {
     '2d-mixture': '2D Gaussian mixture', 'quartic': '2D modified quartic',
     '20d': '20D Gaussian mixture', '50d': '50D Gaussian mixture',
@@ -29,6 +34,11 @@ def summarize(directory):
         rows = list(csv.DictReader(f))
 
     repeats = info['repeats']
+    offset = info.get('repeat_offset', 0)
+    repetitions = list(range(offset + 1, offset + repeats + 1))
+    methods = info.get('methods', METHODS)
+    baseline_method = ('TPIS-E → ULA' if info.get('tpis_sampling') else
+                       'TPIS-E')
     fixed = info.get('schedule', 'runtime') == 'iteration'
     rng = np.random.default_rng(info['seed'] + 3)
     resamples = rng.integers(repeats, size=(5000, repeats))
@@ -41,12 +51,11 @@ def summarize(directory):
         current = {method: sorted(
             (r for r in rows if r['method'] == method
              and int(r['checkpoint']) == checkpoint),
-            key=lambda r: int(r['repetition'])) for method in METHODS}
+            key=lambda r: int(r['repetition'])) for method in methods}
         summary = {}
 
         for method, group in current.items():
-            if [int(r['repetition']) for r in group] != list(
-                    range(1, repeats + 1)):
+            if [int(r['repetition']) for r in group] != repetitions:
                 raise ValueError(f'Missing or duplicate rows for {method}')
 
             seconds = np.array([float(r['elapsed_seconds']) for r in group])
@@ -70,7 +79,9 @@ def summarize(directory):
                 relative = result['median_seconds'] / endpoint
                 result['relative_overrun'] = relative - 1
 
-            for key in ('hot_beta', 'final_step', 'ancestors'):
+            diagnostic_keys = ('hot_beta', 'final_step', 'ancestors',
+                               'cold_acceptance', 'scored_chain_acceptance')
+            for key in diagnostic_keys:
                 if group[0].get(key):
                     values = [float(r[key]) for r in group]
                     result[f'median_{key}'] = float(np.median(values))
@@ -101,10 +112,10 @@ def summarize(directory):
                                   'ci': np.quantile(means, [.025, .975])
                                   .tolist()}
 
-                if method != 'TPIS-E':
+                if method != baseline_method and baseline_method in current:
                     baseline = np.array([
                         float(r[metric]) if r[metric] else np.nan
-                        for r in current['TPIS-E']])
+                        for r in current[baseline_method]])
                     paired = (values - baseline)[resamples]
                     counts = np.isfinite(paired).sum(axis=1)
                     observed = counts > 0
@@ -128,42 +139,96 @@ def set_style():
                          'grid.alpha': 0.22, 'grid.linewidth': 0.6})
 
 
-def draw_curve(ax, summary, metric):
-    for method, color in zip(METHODS, COLORS):
-        rows = [g['methods'][method]
-                for g in summary['checkpoints'].values()]
-        rows = [r for r in rows if metric in r]
+def draw_curve(ax, summary, metric, iterations=False):
+    methods = summary['metadata'].get('methods', METHODS)
+    for method in methods:
+        color = COLORS[method]
+        rows = [(g, g['methods'][method])
+                for g in summary['checkpoints'].values()
+                if metric in g['methods'][method]]
         if rows:
-            t = [r['median_seconds'] for r in rows]
-            mean = [r[metric]['mean'] for r in rows]
-            lo, hi = np.array([r[metric]['ci'] for r in rows]).T
+            t = [g['sampling_iterations'] if iterations
+                 else r['median_seconds'] for g, r in rows]
+            mean = [r[metric]['mean'] for _, r in rows]
+            lo, hi = np.array([r[metric]['ci'] for _, r in rows]).T
             ax.plot(t, mean, label=method, marker='o', ms=3.5, color=color)
             ax.fill_between(t, lo, hi, color=color, alpha=0.13)
 
-    if summary['metadata'].get('schedule') == 'iteration':
+    if not iterations and summary['metadata'].get('schedule') == 'iteration':
         ax.set_xscale('log')
 
 
 def write_report(summaries, output):
-    lines = [
-        '# Benchmark report', '',
-        'TPIS burn-in includes hot exploration and any remaining burn-in '
-        'at the cold temperature. PT-MAKLA burn-in includes adaptation '
-        'and settling. Compilation, diagnostics and file output are '
-        'outside the timed blocks.', '',
-    ]
+    handoff = all(s['metadata'].get('handoff') == 'cold-makla'
+                  for s in summaries.values())
+    population = all(s['metadata'].get('scoring') == 'population'
+                     for s in summaries.values())
+    tempered = all(s['metadata'].get('pt_sampling') == 'tempered'
+                   for s in summaries.values())
+    both_handoffs = all(s['metadata'].get('tpis_sampling') == ['ULA', 'MAKLA']
+                        for s in summaries.values())
+    lines = ['# Benchmark report', '']
+    if both_handoffs:
+        lines.extend([
+            'PT-MAKLA uses one chain per temperature, with ten temperatures '
+            'in one ladder. Replica exchanges continue during sampling '
+            'with the fitted ladder, preconditioner, and step size frozen. '
+            'Each TPIS variant hands the same 1,000 endpoints to both cold '
+            'ULA and identity MAKLA. Each pipeline is charged the shared '
+            'TPIS burn-in time. Each score uses the current TPIS population '
+            'or 1,000 evenly spaced positions from the PT cold trajectory.',
+            ''])
+    elif tempered:
+        lines.extend([
+            'TPIS hands off its 1,000 particles to cold identity MAKLA. '
+            'PT-MAKLA starts from ten of the same initial positions and '
+            'continues with replica exchanges and frozen fitted parameters. '
+            'Each checkpoint scores the current TPIS population and '
+            '1,000 evenly spaced positions from the PT cold trajectory '
+            'accumulated since burn-in.', ''])
+    elif population:
+        lines.extend([
+            'Each method uses the same initial positions and advances '
+            'the same number of states. Each PT-MAKLA ladder has ten '
+            'temperatures and all ladders share the fitted parameters. '
+            'PT-MAKLA arms labeled identity use plain cold MAKLA with '
+            'the same fixed step as the TPIS handoff. The other PT-MAKLA '
+            'arms retain their fitted metric and step. Each score uses '
+            'one current position per chain.', ''])
+    elif handoff:
+        lines.extend([
+            'TPIS uses hot exploration for the full burn-in, followed by '
+            'cold, unpreconditioned fixed-step MAKLA on all 1,000 endpoints. '
+            'PT-MAKLA tunes during burn-in and then advances ten cold MAKLA '
+            'chains with its fitted preconditioner and step size. Scores '
+            'use the TPIS population or one PT trajectory from the former '
+            'cold slot. The comparison holds iteration counts fixed.', ''])
+    else:
+        lines.extend([
+            'TPIS burn-in includes hot exploration and any remaining burn-in '
+            'at the cold temperature. PT-MAKLA burn-in includes adaptation '
+            'and settling.', ''])
+
+    lines.extend(['Compilation, diagnostics and file output are outside '
+                  'the timed blocks.', ''])
 
     for name, summary in summaries.items():
         info = summary['metadata']
+        methods = info.get('methods', METHODS)
         final = list(summary['checkpoints'].values())[-1]
         fixed = info.get('schedule') == 'iteration'
         lines.extend([f'## {NAMES[name]}', ''])
         if fixed:
             count = final['sampling_iterations']
-            burnin_steps = info['pt_warmup']
-            lines.append(f'{info["repeats"]} paired runs, {burnin_steps:,}'
-                         f' burn-in iterations and {count:,} sampling'
-                         ' iterations per method.')
+            pt_burnin = info['pt_warmup']
+            tpis_burnin = info.get('tpis_burnin', pt_burnin)
+            if pt_burnin == tpis_burnin:
+                burnin = f'{pt_burnin:,} burn-in iterations'
+            else:
+                burnin = (f'{pt_burnin:,} PT-MAKLA and {tpis_burnin:,} TPIS '
+                          'burn-in iterations')
+            lines.append(f'{info["repeats"]} paired runs with {burnin} and '
+                         f'{count:,} sampling iterations per method.')
         else:
             budget = final['budget_seconds']
             lines.append(f'{info["repeats"]} paired runs with a final time'
@@ -206,7 +271,64 @@ def write_report(summaries, output):
             lines.append(f'| {method} | ' + ' | '.join(fields) + ' |')
         lines.extend(['', ''])
 
+        if handoff:
+            primary = 'below_minus_12' if name == 'lj7' else 'sliced_w1'
+            score = 'share with V < −12' if name == 'lj7' else 'sliced W₁'
+            lines.extend([
+                f'Mean {score} at each sampling checkpoint.', '',
+                '| Iterations | ' + ' | '.join(methods) + ' |',
+                '| ---: |' + ' ---: |' * len(methods)])
+            for point in summary['checkpoints'].values():
+                fields = []
+                for method in methods:
+                    value = point['methods'][method].get(primary, {})
+                    mean = value.get('mean')
+                    if mean is None:
+                        fields.append('—')
+                    elif name == 'lj7':
+                        fields.append(f'{mean:.2%}')
+                    else:
+                        fields.append(f'{mean:.3f}')
+
+                prefix = f'| {point["sampling_iterations"]:,} | '
+                lines.append(prefix + ' | '.join(fields) + ' |')
+            lines.extend(['', ''])
+
     output.write_text('\n'.join(lines).rstrip() + '\n')
+
+
+def plot_sampling_checkpoints(summaries, output):
+    names = [name for name in TARGETS if name in summaries]
+    rows, columns = (1, 1) if len(names) == 1 else (2, 3)
+    size = (6.4, 3.7) if len(names) == 1 else (10, 5.3)
+    fig, axes = plt.subplots(rows, columns, figsize=size, layout='constrained',
+                             squeeze=False)
+    for ax, name in zip(axes.flat, names):
+        lj_target = name == 'lj7'
+        metric = 'below_minus_12' if lj_target else 'sliced_w1'
+        summary = summaries[name]
+        steps = [g['sampling_iterations']
+                 for g in summary['checkpoints'].values()]
+        draw_curve(ax, summary, metric, iterations=True)
+        tick_indices = np.linspace(0, len(steps) - 1, min(5, len(steps)),
+                                   dtype=int)
+        ax.set_xticks([steps[i] for i in tick_indices])
+        ax.set_title(NAMES[name], loc='left', fontweight='bold')
+        if lj_target:
+            ax.set(ylabel=r'Fraction with $V<-12$', ylim=(0, 1))
+        else:
+            ax.set(ylabel='Mean sliced Wasserstein distance', ylim=(0, None))
+
+    for ax in list(axes.flat)[len(names):]:
+        ax.set_visible(False)
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    columns = 4 if len(labels) <= 4 else 3
+    fig.legend(handles, labels, loc='outside upper center', ncol=columns)
+    fig.supxlabel('Post-burn-in sampling iterations')
+    fig.savefig(output, dpi=180)
+    plt.close(fig)
+
 
 def plot_synthetic(summaries, output):
     names = [name for name in TARGETS if name in summaries and name != 'lj7']
@@ -224,7 +346,8 @@ def plot_synthetic(summaries, output):
         ax.set_visible(False)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc='outside upper center', ncol=4)
+    columns = 4 if len(labels) <= 4 else 3
+    fig.legend(handles, labels, loc='outside upper center', ncol=columns)
     fig.supxlabel('Median elapsed CPU wall time (s)')
     fig.supylabel('Mean sliced Wasserstein distance')
     fig.savefig(output, dpi=180)
@@ -234,7 +357,11 @@ def plot_synthetic(summaries, output):
 def plot_2d(data, output):
     names = [name for name in ('2d-mixture', 'quartic')
              if (data / name / 'final_draws.npz').exists()]
-    fig, axes = plt.subplots(len(names), 4, figsize=(9.5, 3.3 * len(names)),
+    with np.load(data / names[0] / 'final_draws.npz') as saved:
+        methods = saved.files
+    width = 9.5 * len(methods) / 4
+    fig, axes = plt.subplots(len(names), len(methods),
+                             figsize=(width, 3.3 * len(names)),
                              layout='constrained', squeeze=False)
 
     for row, name in enumerate(names):
@@ -248,7 +375,8 @@ def plot_2d(data, output):
         energy = np.asarray(-jax.jit(jax.vmap(target.log_density))(inputs))
         levels = energy.min() + np.array([0.6, 1.5, 3, 5, 8, 12])
         with np.load(data / name / 'final_draws.npz') as saved:
-            for ax, method, color in zip(axes[row], METHODS, COLORS):
+            for ax, method in zip(axes[row], methods):
+                color = COLORS[method]
                 points = saved[method][:, ::12, :].reshape(-1, 2)
                 ax.contour(X, Y, energy.reshape(X.shape), levels=levels,
                            colors='#596271', linewidths=0.5, alpha=0.65)
@@ -274,11 +402,13 @@ def plot_region_masses(summaries, output):
         final = list(summary['checkpoints'].values())[-1]['methods']
         regions = np.arange(1, len(reference) + 1)
 
-        for i, (method, color) in enumerate(zip(METHODS, COLORS)):
-            offset = (i - 1.5) * 0.17
+        width = 0.68 / len(final)
+        for i, method in enumerate(final):
+            color = COLORS[method]
+            offset = (i - (len(final) - 1) / 2) * width
             means = [final[method].get(f'mass_{r}', {}).get('mean', np.nan)
                      for r in regions]
-            ax.bar(regions + offset, means, width=0.16, label=method,
+            ax.bar(regions + offset, means, width=0.94 * width, label=method,
                    color=color)
 
         ax.scatter(regions, reference, color='#202635', marker='_', s=230,
@@ -290,7 +420,8 @@ def plot_region_masses(summaries, output):
         ax.set_visible(False)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc='outside upper center', ncol=5)
+    columns = 5 if len(labels) <= 5 else 4
+    fig.legend(handles, labels, loc='outside upper center', ncol=columns)
     fig.supxlabel('Mixture component or quartic region')
     fig.supylabel('Fraction of draws')
     fig.savefig(output, dpi=180)
@@ -298,13 +429,16 @@ def plot_region_masses(summaries, output):
 
 
 def plot_lj(directory, summary, output):
-    fig, axes = plt.subplots(1, 4, figsize=(9.4, 3), sharex=True, sharey=True,
-                             layout='constrained')
+    methods = summary['metadata'].get('methods', METHODS)
+    width = 9.4 * len(methods) / 4
+    fig, axes = plt.subplots(1, len(methods), figsize=(width, 3),
+                             sharex=True, sharey=True, layout='constrained')
     bins = np.arange(-12.75, -5.0 + 0.125, 0.25)
     energy = jax.jit(jax.vmap(lj.potential))
 
     with np.load(directory / 'final_draws.npz') as saved:
-        for ax, method, color in zip(axes, METHODS, COLORS):
+        for ax, method in zip(axes, methods):
+            color = COLORS[method]
             draws = saved[method].reshape(-1, 11)
             values = np.asarray(energy(draws))
             heights = np.histogram(values, bins)[0] / (len(draws) * 0.25)
@@ -329,7 +463,8 @@ def plot_lj(directory, summary, output):
         ax.set(xlabel='Median elapsed CPU wall time (s)', ylabel=label)
         ax.set_ylim(bottom=0, top=1)
     handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, ncol=4, loc='outside upper center')
+    columns = 4 if len(labels) <= 4 else 3
+    fig.legend(handles, labels, ncol=columns, loc='outside upper center')
     fig.savefig(output / 'lj_runtime.png', dpi=180)
     plt.close(fig)
 
@@ -354,6 +489,10 @@ def main():
         plot_2d(args.run, output / 'samples_2d.png')
     if 'lj7' in summaries:
         plot_lj(args.run / 'lj7', summaries['lj7'], output)
+    if all(s['metadata'].get('handoff') == 'cold-makla'
+           for s in summaries.values()):
+        checkpoint_plot = output / 'sampling_checkpoints.png'
+        plot_sampling_checkpoints(summaries, checkpoint_plot)
     result = json.dumps(summaries, indent=2, allow_nan=False) + '\n'
     (args.run / 'summary.json').write_text(result)
     write_report(summaries, args.run / 'report.md')

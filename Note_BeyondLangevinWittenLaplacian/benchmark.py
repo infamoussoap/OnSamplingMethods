@@ -21,6 +21,7 @@ import lennard_jones as lj
 from figure3_targets import (FourChannelQuartic, gaussian_mixture_2d,
                              quartic_region)
 from gaussian_mixture import GaussianMixture20D, GaussianMixture50D
+from makla import make_cold_runner
 from pt_makla import PTMAKLABCSS2
 from tpis import make_tpis
 
@@ -34,8 +35,14 @@ TARGETS = {
     'lj7': ('Init_LJ7.mat', 299, .001 / 20, .001 / 20, 3 / 20),
 }
 METHODS = ('PT-MAKLA fixed', 'PT-MAKLA tuned', 'TPIS-E', 'TPIS-FK')
+CASE_STUDY_METHODS = (*METHODS[:2],
+                      *(f'{method} → {kernel}' for method in METHODS[2:]
+                        for kernel in ('ULA', 'MAKLA')))
+PT_IDENTITY = {'PT-MAKLA fixed → identity': METHODS[0],
+               'PT-MAKLA tuned → identity': METHODS[1]}
 REPLICAS = 10
 SCORE_COUNT = 1000
+CHECKPOINT_INTERVAL = 1000
 PT_CHUNK = 250
 TPIS_CHUNK = 24
 
@@ -60,15 +67,27 @@ def inside_chart(x):
     return (x[:, 0] > 0) & (x[:, 2] > 0)
 
 
-def synthetic_metrics(target, name, seed):
+def synthetic_metrics(target, name, seed, count=SCORE_COUNT):
     rng = np.random.default_rng(seed)
     points = target.sample(rng, 52_000)
     reference, iid, region_ref = np.split(points, [1000, 2000])
     directions = rng.normal(size=(points.shape[-1], 64))
     directions /= np.linalg.norm(directions, axis=0)
     projected = np.sort(reference @ directions, axis=0)
-    iid_projected = np.sort(iid @ directions, axis=0)
-    iid_w1 = float(np.abs(iid_projected - projected).mean())
+
+    edges = np.union1d(np.linspace(0, 1, count + 1),
+                      np.linspace(0, 1, len(reference) + 1))
+    centers = (edges[1:] + edges[:-1]) / 2
+    width = np.diff(edges)
+    sample_indices = (centers * count).astype(int)
+    reference_quantiles = projected[(centers * len(reference)).astype(int)]
+
+    def sliced_w1(draws):
+        quantiles = np.sort(draws @ directions, axis=0)[sample_indices]
+        distance = np.abs(quantiles - reference_quantiles).mean(axis=1)
+        return float(width @ distance)
+
+    iid_w1 = sliced_w1(iid[:count])
 
     if name == 'quartic':
         label, regions = quartic_region, 3
@@ -87,9 +106,10 @@ def synthetic_metrics(target, name, seed):
     masses = reference_counts / len(region_ref)
 
     def evaluate(draws):
+        if len(draws) != count:
+            raise ValueError(f'Expected {count} evaluation positions')
         estimate = np.bincount(label(draws), minlength=regions) / len(draws)
-        w1 = np.abs(np.sort(draws @ directions, axis=0) - projected).mean()
-        return {'sliced_w1': float(w1),
+        return {'sliced_w1': sliced_w1(draws),
                 'mass_tv': float(np.abs(estimate - masses).sum() / 2),
                 'regions_visited': int(np.count_nonzero(estimate)),
                 **{f'mass_{i + 1}': float(p) for i, p in enumerate(estimate)}}
@@ -168,16 +188,22 @@ def run_tpis(sampler, key, x, u, args, explore_steps, checkpoints):
         state, duration = time_call(advance, state, remaining)
         elapsed += duration
 
-    warmup_seconds = elapsed
     settings = {'ancestors': int(ancestors)}
+    return ula_handoff(advance, state, elapsed, settings, checkpoints,
+                       args.matched_runtime)
+
+
+def ula_handoff(advance, state, elapsed, settings, checkpoints,
+                matched_runtime=False):
+    warmup_seconds = elapsed
     measured = []
     sweeps = 0
 
     for end in checkpoints:
-        minimum = 1 if args.matched_runtime else end
-        budget = end if args.matched_runtime else 0.0
+        minimum = 1 if matched_runtime else end
+        budget = end if matched_runtime else 0.0
         while sweeps < minimum or elapsed < budget:
-            steps = TPIS_CHUNK if args.matched_runtime else minimum - sweeps
+            steps = TPIS_CHUNK if matched_runtime else minimum - sweeps
             state, duration = time_call(advance, state, steps)
             elapsed += duration
             sweeps += steps
@@ -188,9 +214,48 @@ def run_tpis(sampler, key, x, u, args, explore_steps, checkpoints):
     return measured
 
 
-def prepare_checkpoints(run, rng, name, args):
+def cold_handoff(cold, key, x, factor, step, elapsed, checkpoints, settings,
+                 record_first):
+    initialize, advance = cold
+    state, initial_seconds = time_call(initialize, key, x)
+    warmup = elapsed
+    elapsed += initial_seconds
+    measured, history = [], []
+    sweeps = 0
+    acceptance = np.zeros(len(x), dtype=np.int64)
+
+    for end in checkpoints:
+        steps = end - sweeps
+        (state, trace, accepted), duration = time_call(
+            advance, state, factor, step, steps, record_first)
+        elapsed += duration
+        sweeps = end
+        acceptance += np.asarray(accepted)
+
+        if record_first:
+            history.append(np.asarray(trace))
+            scores = np.concatenate(history)
+            indices = np.rint(np.linspace(0, len(scores) - 1, SCORE_COUNT))
+            scores = scores[indices.astype(int)]
+        else:
+            scores = np.asarray(state[1])
+
+        diagnostic = {**settings, 'cold_acceptance': acceptance.mean() / end}
+        if record_first:
+            diagnostic['scored_chain_acceptance'] = acceptance[0] / end
+
+        measured.append((scores, elapsed, warmup, sweeps, diagnostic))
+
+    return measured
+
+
+def prepare_checkpoints(run, rng, name, args, methods):
     if args.matched_runtime:
         checkpoints = [0.0]
+    elif args.makla_handoff:
+        every = range(CHECKPOINT_INTERVAL, args.sampling + 1,
+                      CHECKPOINT_INTERVAL)
+        checkpoints = sorted({*every, args.sampling})
     else:
         halfway = max(SCORE_COUNT, (args.sampling + 1) // 2)
         checkpoints = sorted({SCORE_COUNT, halfway, args.sampling})
@@ -198,18 +263,24 @@ def prepare_checkpoints(run, rng, name, args):
     print(f'{name}: compiling sampler kernels', flush=True)
     pilot = {}
 
-    for i, method in enumerate(METHODS):
+    for i, method in enumerate(methods):
         key = jax.random.fold_in(rng, 10000 + i)
         compile_points = checkpoints
-        if not args.matched_runtime and method in METHODS[2:]:
+        if not (args.matched_runtime or args.makla_handoff) and (
+                method in METHODS[2:]):
             compile_points = [1]
+        if args.makla_handoff:
+            compile_points = [checkpoints[0]]
+            remainder = args.sampling % CHECKPOINT_INTERVAL
+            if remainder:
+                compile_points.append(checkpoints[0] + remainder)
         run(method, 0, key, compile_points)
 
         if args.matched_runtime:
             times = []
             for rep in range(min(args.repeats, 3)):
                 key = jax.random.fold_in(rng, 11000 + 4 * rep + i)
-                times.append(run(method, rep, key, checkpoints)[0][1])
+                times.append(run(method, rep, key, checkpoints)[method][0][1])
 
             pilot[method] = times
             print(f'{name}: {method} pilot {np.median(times):.3f} s',
@@ -226,18 +297,45 @@ def prepare_checkpoints(run, rng, name, args):
 
 def run_target(name, args, output):
     file, explore, step, weight, beta = TARGETS[name]
-    positions, tangents = load_starts(file, args.repeats)
+    methods = METHODS
+    if args.pt_identity == 'only':
+        methods = tuple(PT_IDENTITY)
+    elif args.pt_identity == 'include':
+        methods = (*METHODS, *PT_IDENTITY)
+    output_methods = CASE_STUDY_METHODS if args.case_study else methods
+    if args.makla_handoff:
+        explore = args.tpis_burnin or args.burnin
+    total_repeats = args.repeat_offset + args.repeats
+    positions, tangents = load_starts(file, total_repeats)
+    positions = positions[args.repeat_offset:]
+    tangents = tangents[args.repeat_offset:]
     seed = args.seed + 113 * list(TARGETS).index(name)
     split = np.random.default_rng(seed + 1)
-    indices = np.array([split.choice(SCORE_COUNT, REPLICAS, replace=False)
-                        for _ in range(args.repeats)])
-    pt_starts = jax.block_until_ready(
-        positions[jnp.arange(args.repeats)[:, None], indices])
+    rep_indices = jnp.arange(args.repeats)[:, None]
 
+    if args.population is None:
+        indices = np.array([split.choice(SCORE_COUNT, REPLICAS, replace=False)
+                            for _ in range(total_repeats)])
+        indices = indices[args.repeat_offset:]
+        pt_starts = jax.block_until_ready(positions[rep_indices, indices])
+    else:
+        indices = np.array([split.permutation(SCORE_COUNT)[:args.population]
+                            for _ in range(total_repeats)])
+        indices = indices[args.repeat_offset:]
+        positions, tangents = jax.block_until_ready((
+            positions[rep_indices, indices], tangents[rep_indices, indices]))
+        pt_starts = positions
+
+    particles = positions.shape[1]
+    replicas = pt_starts.shape[1]
+    ladders = replicas // REPLICAS
+
+    batch_value_grad = None
+    allowed = None
     if name == 'lj7':
         log_density = lj.log_density
         evaluate, reference = lj_metrics, {}
-        pt = PTMAKLABCSS2(log_density, allowed=inside_chart)
+        allowed = inside_chart
         clip, initial_step = clip_chart, 5e-5
     else:
         create = {'2d-mixture': gaussian_mixture_2d,
@@ -245,54 +343,122 @@ def run_target(name, args, output):
                   '20d': lambda: GaussianMixture20D(20261202),
                   '50d': GaussianMixture50D}
         target = create[name]()
-        evaluate, reference = synthetic_metrics(target, name, seed + 2)
+        evaluate, reference = synthetic_metrics(target, name, seed + 2,
+                                                particles)
         log_density = target.log_density
-        pt = PTMAKLABCSS2(log_density)
         clip, initial_step = lambda x: x, 0.3
+        if name != 'quartic':
+            batch_value_grad = target.batch_value_grad
 
+    pt = PTMAKLABCSS2(log_density, allowed=allowed, ladders=ladders)
     tpis = {method: make_tpis(log_density, method[5:], name, explore, step,
                              weight, beta, clip)
-            for method in METHODS[2:]}
+            for method in METHODS[2:] if method in methods}
     rng = jax.random.key(seed)
+    if args.makla_handoff:
+        cold = make_cold_runner(log_density, allowed, batch_value_grad)
+        cold_step = float(np.sqrt(2 * step))
 
-    def run(method, index, key, checkpoints):
-        if method in METHODS[:2]:
+    def run_handoff(method, index, key, checkpoints):
+        parent = PT_IDENTITY.get(method, method)
+        if parent in METHODS[:2]:
+            (state, fitted, _), elapsed = time_call(
+                pt.warmup, key, pt_starts[index], steps=args.burnin,
+                settle=min(1000, args.burnin // 5), step_size=initial_step,
+                hot_beta=args.hot_beta, tune_hot_beta=parent == METHODS[1])
+            identity = method in PT_IDENTITY
+            factor = None if identity else fitted['factor']
+            sampling_step = cold_step if identity else fitted['step_size']
+            settings = {'hot_beta': float(fitted['beta'][-1]),
+                        'final_step': sampling_step,
+                        'sampling_metric': 'identity' if identity else 'fit'}
+            return cold_handoff(
+                cold, state[0], state[1], factor, sampling_step,
+                elapsed, checkpoints, settings,
+                record_first=args.population is None)
+
+        (state, ancestors), elapsed = time_call(
+            tpis[method][0], key, positions[index], tangents[index])
+        settings = {'ancestors': int(ancestors), 'final_step': cold_step,
+                    'sampling_metric': 'identity'}
+        return cold_handoff(
+            cold, *state, None, cold_step, elapsed, checkpoints, settings,
+            record_first=False)
+
+    def run(method, index, key, checkpoints, reverse=False):
+        if args.case_study and method in METHODS[2:]:
+            explore_hot, advance = tpis[method]
+            (state, ancestors), elapsed = time_call(
+                explore_hot, key, positions[index], tangents[index])
+            settings = {'ancestors': int(ancestors)}
+            kernels = ('MAKLA', 'ULA') if reverse else ('ULA', 'MAKLA')
+            result = {}
+            for kernel in kernels:
+                step_size = step if kernel == 'ULA' else cold_step
+                details = {**settings, 'final_step': step_size,
+                           'sampling_metric': 'identity'}
+                if kernel == 'ULA':
+                    measured = ula_handoff(advance, state, elapsed, details,
+                                           checkpoints)
+                else:
+                    measured = cold_handoff(
+                        cold, *state, None, cold_step, elapsed, checkpoints,
+                        details, record_first=False)
+
+                result[f'{method} → {kernel}'] = measured
+
+            return result
+
+        if method in METHODS[:2] and (
+                args.pt_tempered_sampling or not args.makla_handoff):
             tuned = method == METHODS[1]
-            return run_pt(pt, key, pt_starts[index], tuned, initial_step,
-                          args, checkpoints)
+            measured = run_pt(pt, key, pt_starts[index], tuned, initial_step,
+                              args, checkpoints)
+        elif args.makla_handoff:
+            measured = run_handoff(method, index, key, checkpoints)
+        else:
+            measured = run_tpis(tpis[method], key, positions[index],
+                                tangents[index], args, explore, checkpoints)
 
-        return run_tpis(tpis[method], key, positions[index], tangents[index],
-                        args, explore, checkpoints)
+        return {method: measured}
 
-    checkpoints, pilot = prepare_checkpoints(run, rng, name, args)
-    rows, final = [], {method: [] for method in METHODS}
+    checkpoints, pilot = prepare_checkpoints(run, rng, name, args, methods)
+    tpis_burnin = (explore if args.matched_runtime or args.makla_handoff
+                   else args.burnin)
+    rows, final = [], {method: [] for method in output_methods}
 
     for rep in range(args.repeats):
-        for method in np.roll(METHODS, rep % len(METHODS)):
-            key = jax.random.fold_in(rng, 4 * rep + METHODS.index(method))
-            measurements = run(method, rep, key, checkpoints)
-            final[method].append(measurements[-1][0])
-            burnin = args.burnin
-            if args.matched_runtime and method in METHODS[2:]:
-                burnin = explore
+        repetition = args.repeat_offset + rep
+        for method in np.roll(methods, repetition % len(methods)):
+            parent = PT_IDENTITY.get(method, method)
+            key = jax.random.fold_in(rng, len(METHODS) * repetition
+                                     + METHODS.index(parent))
+            branches = run(method, rep, key, checkpoints,
+                           reverse=repetition % 2)
+            burnin = tpis_burnin if method in METHODS[2:] else args.burnin
 
-            for j, (draws, elapsed, warmup, sweeps, tuning) in enumerate(
-                    measurements):
-                finite = bool(np.isfinite(draws).all())
-                metrics = evaluate(draws) if finite else {}
-                finite = finite and all(np.isfinite(list(metrics.values())))
-                row = {'repetition': rep + 1, 'method': str(method),
-                       'checkpoint': j + 1, 'burnin_steps': burnin,
-                       'elapsed_seconds': elapsed, 'warmup_seconds': warmup,
-                       'sampling_seconds': elapsed - warmup,
-                       'cold_sweeps': sweeps, 'finite': finite,
-                       **tuning, **(metrics if finite else {})}
-                if args.matched_runtime:
-                    row['budget_seconds'] = checkpoints[j]
+            for label, measurements in branches.items():
+                final[label].append(measurements[-1][0])
+                for j, (draws, elapsed, warmup, sweeps, tuning) in enumerate(
+                        measurements):
+                    finite = bool(np.isfinite(draws).all())
+                    metrics = evaluate(draws) if finite else {}
+                    finite_scores = np.isfinite(list(metrics.values())).all()
+                    finite = finite and finite_scores
+                    row = {'repetition': repetition + 1, 'method': str(label),
+                           'checkpoint': j + 1, 'burnin_steps': burnin,
+                           'elapsed_seconds': elapsed,
+                           'warmup_seconds': warmup,
+                           'sampling_seconds': elapsed - warmup,
+                           'cold_sweeps': sweeps, 'finite': finite,
+                           **tuning, **(metrics if finite else {})}
+                    if args.matched_runtime:
+                        row['budget_seconds'] = checkpoints[j]
 
-                rows.append(row)
+                    rows.append(row)
 
-        print(f'{name}: repetition {rep + 1}/{args.repeats}', flush=True)
+        print(f'{name}: repetition {repetition + 1}/{total_repeats}',
+              flush=True)
 
     dest = output / name
     dest.mkdir()
@@ -305,11 +471,13 @@ def run_target(name, args, output):
     np.savez_compressed(dest / 'final_draws.npz',
                         **{str(k): np.stack(v) for k, v in final.items()})
     metadata = {'target': name, 'seed': seed, 'repeats': args.repeats,
-                'particles': SCORE_COUNT, 'replicas': REPLICAS,
+                'repeat_offset': args.repeat_offset,
+                'methods': list(output_methods),
+                'particles': particles, 'replicas': replicas,
+                'pt_ladders': ladders, 'pt_temperatures': REPLICAS,
                 'schedule': 'runtime' if args.matched_runtime else 'iteration',
                 'pt_warmup': args.burnin, 'pt_initial_step': initial_step,
-                'tpis_burnin': (explore if args.matched_runtime else
-                                args.burnin),
+                'tpis_burnin': tpis_burnin,
                 'pt_initial_hot_beta': args.hot_beta,
                 'checkpoints': checkpoints, 'pilot_seconds': pilot,
                 'explore_steps': explore, 'tpis_step': step,
@@ -318,6 +486,17 @@ def run_target(name, args, output):
                 'system': platform.platform(), 'jax': jax.__version__,
                 'numpy': np.__version__, 'device': str(jax.devices()[0]),
                 **reference}
+    if args.case_study:
+        metadata.update(tpis_sampling=['ULA', 'MAKLA'],
+                        shared_tpis_warmup=True)
+    if args.makla_handoff:
+        metadata.update(handoff='cold-makla', plain_makla_step=cold_step)
+        if args.pt_tempered_sampling:
+            metadata['pt_sampling'] = 'tempered'
+        if args.population is None:
+            metadata['scored_pt_chain_zero_based'] = 0
+        else:
+            metadata.update(scoring='population', shared_starts=True)
     (dest / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
 
 
@@ -325,18 +504,58 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--target', choices=TARGETS, action='append')
+    parser.add_argument('--case-study', action='store_true',
+                        help='frozen PT and both TPIS-to-ULA/MAKLA handoffs')
     parser.add_argument('--seed', default=20261202, type=int)
     parser.add_argument('--repeats', default=30, type=int)
+    parser.add_argument('--repeat-offset', default=0, type=int,
+                        help='skip this many starting ensembles and seeds')
     parser.add_argument('--burnin', '--pt-warmup', type=int)
+    parser.add_argument('--tpis-burnin', type=int,
+                        help='hot TPIS sweeps before the MAKLA handoff')
     parser.add_argument('--sampling', type=int)
     parser.add_argument('--matched-runtime', action='store_true')
+    parser.add_argument('--makla-handoff', action='store_true')
+    parser.add_argument('--pt-tempered-sampling', action='store_true',
+                        help='keep the single PT ladder active after warm-up')
+    parser.add_argument('--population', type=int,
+                        help='match TPIS particles and PT chains')
+    parser.add_argument('--pt-identity', choices=('include', 'only'),
+                        help='run identity MAKLA after PT-MAKLA burn-in')
     parser.add_argument('--hot-beta', default=0.05, type=float)
     parser.add_argument('--budget-multipliers', default=(1, 1.5, 2.0),
                         type=float, nargs='+')
     args = parser.parse_args()
 
+    if args.case_study:
+        args.makla_handoff = args.pt_tempered_sampling = True
+        if args.burnin is None:
+            args.burnin = 10_000
+        if args.tpis_burnin is None:
+            args.tpis_burnin = 1_000
+        if args.sampling is None:
+            args.sampling = 20_000
+
     if args.burnin is None:
-        args.burnin = 10_000 if args.matched_runtime else 3_000
+        args.burnin = 1_000 if args.makla_handoff else 3_000
+        if args.matched_runtime:
+            args.burnin = 10_000
+    if args.matched_runtime and args.makla_handoff:
+        parser.error('The MAKLA handoff uses fixed iteration counts')
+    if args.tpis_burnin is not None and (
+            not args.makla_handoff or args.tpis_burnin < 1):
+        parser.error('--tpis-burnin requires a positive MAKLA handoff length')
+    if args.pt_tempered_sampling and (not args.makla_handoff
+                                      or args.population is not None):
+        parser.error('--pt-tempered-sampling requires a single PT ladder '
+                     'with --makla-handoff and no --population')
+    if args.pt_identity and args.population is None:
+        parser.error('The PT identity handoff requires --population')
+    if args.population is not None and (
+            not args.makla_handoff or not REPLICAS <= args.population
+            <= SCORE_COUNT or args.population % REPLICAS):
+        parser.error('Matched populations require --makla-handoff and a '
+                     'multiple of 10 from 10 to 1000')
     if args.matched_runtime and args.sampling is not None:
         parser.error('Use --sampling with the fixed-iteration schedule')
     if args.sampling is None:
@@ -344,12 +563,16 @@ def main():
 
     names = list(dict.fromkeys(args.target or TARGETS))
     m = args.budget_multipliers
-    if not (1 <= args.repeats <= 30 and args.burnin >= 10
+    if not (args.repeat_offset >= 0
+            and 1 <= args.repeats <= 30 - args.repeat_offset):
+        parser.error('Repetitions must fit within the 30 released ensembles')
+    if not (args.burnin >= 10
             and 1e-4 <= args.hot_beta < .9 and m[0] >= 1
             and np.isfinite(m).all() and (np.diff(m) > 0).all()):
-        parser.error('Invalid repetition count, PT setup or time budgets')
+        parser.error('Invalid PT setup or time budgets')
     if not args.matched_runtime:
-        if args.burnin < max(TARGETS[n][1] for n in names):
+        if not args.makla_handoff and (
+                args.burnin < max(TARGETS[n][1] for n in names)):
             parser.error('Burn-in must cover the full TPIS hot phase')
         if args.sampling < SCORE_COUNT:
             parser.error(f'Sampling must be at least {SCORE_COUNT}')

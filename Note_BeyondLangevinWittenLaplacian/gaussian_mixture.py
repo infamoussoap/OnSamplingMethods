@@ -27,6 +27,18 @@ class GaussianMixture:
     def log_density(self, x):
         return logsumexp(self.log_components(x))
 
+    def batch_value_grad(self, x):
+        """ Evaluate the cold potential and gradient for (n, d) points. """
+        centered = x[:, None] - self.means
+        precision = (self.precisions + self.precisions.swapaxes(-1, -2)) / 2
+        g = jnp.einsum('kij,nkj->nki', precision, centered)
+        terms = self.log_weights - 0.5 * (centered * g).sum(axis=-1)
+        shift = terms.max(axis=1)
+        weights = jnp.exp(terms - shift[:, None])
+        normalizer = weights.sum(axis=1)
+        gradient = (weights[..., None] * g).sum(axis=1) / normalizer[:, None]
+        return -shift - jnp.log(normalizer), gradient
+
     def sample(self, rng, size):
         labels = rng.choice(len(self.weights), size, p=self.weights)
         z = rng.standard_normal((size, self.means.shape[1]))

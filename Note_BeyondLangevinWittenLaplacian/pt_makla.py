@@ -6,63 +6,42 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from makla import make_makla_core
 
-def make_pt_runner(log_density, friction, target_accept, allowed):
-    def potential(x):
-        return -log_density(x)
 
-    b1 = (3 - np.sqrt(3)) / 6
-    b, a = (b1, 1 - 2 * b1, b1), (0.5, 0.5)
-    grad = jax.vmap(jax.grad(potential))
-    value_grad = jax.vmap(jax.value_and_grad(potential))
+def make_pt_runner(log_density, friction, target_accept, allowed, ladders=1):
+    initialize_local, local = make_makla_core(log_density, friction, allowed)
 
     @jax.jit
     def initialize(key, positions):
-        key, momentum_key = jax.random.split(key)
-        energy, g = value_grad(positions)
-        momentum = jax.random.normal(momentum_key, positions.shape,
-                                     dtype=positions.dtype)
-        return (key, positions, momentum, energy, g,
-                jnp.arange(len(positions)), jnp.asarray(0))
+        state = initialize_local(key, positions)
+        return (*state, jnp.arange(len(positions)), jnp.asarray(0))
 
-    def sweep(state, beta, L, step):
+    def sweep(state, beta, chain_beta, L, step):
         key, x, v, U, g, replicas, parity = state
         key, jitter, mh, ou, swap = jax.random.split(key, 5)
         jitter = jax.random.uniform(jitter, (2,), dtype=x.dtype)
         dt = step * jnp.where(jitter[0] < 0.75, 1.0, 1.0 - jitter[1]**(1 / 3))
-        tempered_beta = beta[:, None]
-
-        y = x
-        u = v - b[0] * dt * tempered_beta * (g @ L)
-        for a_i, b_i in zip(a[:-1], b[1:-1]):
-            y = y + a_i * dt * (u @ L.T)
-            u = u - b_i * dt * tempered_beta * (grad(y) @ L)
-
-        y = y + a[-1] * dt * (u @ L.T)
-        new_U, new_g = value_grad(y)
-        u = u - b[-1] * dt * tempered_beta * (new_g @ L)
-        delta = beta * (new_U - U) + 0.5 * ((u**2 - v**2).sum(axis=1))
-        valid = jnp.isfinite(delta) & allowed(y)
-        probability = jnp.where(valid,
-                                jnp.exp(jnp.minimum(0.0, -delta)), 0.0)
-        accepted = jax.random.uniform(mh, beta.shape) < probability
-        x = jnp.where(accepted[:, None], y, x)
-        v = jnp.where(accepted[:, None], u, -v)
-        U = jnp.where(accepted, new_U, U)
-        g = jnp.where(accepted[:, None], new_g, g)
-
-        gh = friction * dt
-        noise = jax.random.normal(ou, v.shape, dtype=v.dtype)
-        v = jnp.exp(-gh) * v + jnp.sqrt(-jnp.expm1(-2.0 * gh)) * noise
+        x, v, U, g, accepted, probability = local(
+            x, v, U, g, chain_beta, L, dt, mh, ou)
 
         edge = jnp.arange(len(beta) - 1)
         attempted = edge % 2 == parity
-        log_ratio = (beta[:-1] - beta[1:]) * (U[:-1] - U[1:])
-        threshold = jnp.log(jax.random.uniform(swap, edge.shape))
+        energy = U.reshape(ladders, len(beta))
+        log_ratio = (beta[:-1] - beta[1:]) * (energy[:, :-1] - energy[:, 1:])
+        threshold = jnp.log(jax.random.uniform(swap, log_ratio.shape))
         exchanged = attempted & (threshold < log_ratio)
         offset = exchanged.astype(edge.dtype)
-        permutation = jnp.arange(len(beta)) + jnp.pad(offset, (0, 1))
-        permutation -= jnp.pad(offset, (1, 0))
+        permutation = jnp.arange(len(U)).reshape(ladders, len(beta))
+        permutation += jnp.pad(offset, ((0, 0), (0, 1)))
+        permutation -= jnp.pad(offset, ((0, 0), (1, 0)))
+        permutation = permutation.ravel()
+
+        if ladders == 1:
+            exchanged = exchanged[0]
+        else:
+            attempted = attempted.astype(edge.dtype) * ladders
+            exchanged = exchanged.sum(axis=0)
 
         state = (key, x[permutation], v[permutation], U[permutation],
                  g[permutation], replicas[permutation], 1 - parity)
@@ -72,11 +51,12 @@ def make_pt_runner(log_density, friction, target_accept, allowed):
     @partial(jax.jit, static_argnames=('steps', 'tune'))
     def block(state, beta, L, step, steps, tune=False):
         log_step = jnp.log(step)
-        weights = beta / beta.sum()
+        chain_beta = jnp.tile(beta, ladders)
+        weights = chain_beta / chain_beta.sum()
 
         def advance(carry, i):
             state, log_step, average = carry
-            state, record, probability = sweep(state, beta, L,
+            state, record, probability = sweep(state, beta, chain_beta, L,
                                                jnp.exp(log_step))
 
             if tune:
@@ -122,21 +102,22 @@ def window_covariance(draws, beta, ridge):
 
 
 class PTMAKLABCSS2:
-    """ One-chain-per-temperature PT with a finite adaptive warmup. """
+    """ PT with shared adaptive parameters and disjoint exchange ladders. """
 
     def __init__(self, log_density, friction=0.1, target_accept=0.9,
-                 target_swap=0.30, ridge=0.001, allowed=None):
+                 target_swap=0.30, ridge=0.001, allowed=None, ladders=1):
         if not (0 < target_accept < 1 and 0 < target_swap < 1
-                and friction > 0 and ridge > 0):
+                and friction > 0 and ridge > 0 and ladders >= 1):
             raise ValueError('Use positive friction and ridge and valid rates')
 
         self.target_swap = target_swap
         self.ridge = ridge
+        self.ladders = ladders
         if allowed is None:
             allowed = lambda x: jnp.ones(len(x), dtype=bool)
 
         self.initialize, self.block = make_pt_runner(
-            log_density, friction, target_accept, allowed)
+            log_density, friction, target_accept, allowed, ladders)
 
     def warmup(self, key, positions, steps=10_000, window=1000, settle=1000,
                step_size=0.3, hot_beta=0.05, tune_hot_beta=False,
@@ -147,8 +128,9 @@ class PTMAKLABCSS2:
             ----------
             key : jax.Array
                 JAX random key.
-            positions : (K, d) array_like
-                Initial positions for K temperature slots, cold first.
+            positions : (n, d) array_like
+                Initial positions grouped by ladder, with each ladder
+                ordered cold first.
             steps, window, settle : int
                 Total warmup sweeps, target window length, and final fixed
                 sweeps. The adaptive part uses at least two windows.
@@ -174,6 +156,9 @@ class PTMAKLABCSS2:
         if positions.ndim != 2 or min(positions.shape[0] - 1,
                                       positions.shape[1]) < 1:
             raise ValueError('Expected at least two initial chain positions')
+        temperatures, extra = divmod(len(positions), self.ladders)
+        if extra or temperatures < 2:
+            raise ValueError('Ladders need equally many temperature slots')
         if not (0 < hot_beta < 1 and np.isfinite(step_size) and step_size > 0
                 and adaptive_steps >= 4 and window >= 2 and settle >= 0):
             raise ValueError('Invalid ladder, step size or warmup lengths')
@@ -181,7 +166,7 @@ class PTMAKLABCSS2:
                                   <= hot_beta_bounds[1] < 1):
             raise ValueError('Initial hot beta must lie in the tuning bounds')
 
-        beta = np.geomspace(1.0, hot_beta, len(positions))
+        beta = np.geomspace(1.0, hot_beta, temperatures)
         covariance = np.eye(positions.shape[1])
         L = covariance.copy()
         state = self.initialize(key, positions)
@@ -206,7 +191,8 @@ class PTMAKLABCSS2:
 
             if index < count - 1:
                 gain = 1 / np.sqrt(index + 2)
-                estimate = window_covariance(draws, beta, self.ridge)
+                chain_beta = np.tile(beta, self.ladders)
+                estimate = window_covariance(draws, chain_beta, self.ridge)
                 covariance += gain * (estimate - covariance)
                 L = np.linalg.cholesky(covariance)
                 beta = update_ladder(beta, rates, gain, self.target_swap,
