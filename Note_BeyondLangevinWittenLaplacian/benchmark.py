@@ -1,4 +1,4 @@
-"""Run the four samplers from scratch under common CPU-time checkpoints."""
+"""Run the four samplers from scratch and time both phases."""
 
 import argparse
 import csv
@@ -128,10 +128,10 @@ def time_call(call, *args, **kwargs):
     return result, perf_counter() - start
 
 
-def run_pt(sampler, key, positions, tuned, step, args, seconds):
+def run_pt(sampler, key, positions, tuned, step, args, checkpoints):
     warmup, elapsed = time_call(
-        sampler.warmup, key, positions, steps=args.pt_warmup,
-        settle=min(1000, args.pt_warmup // 5), step_size=step,
+        sampler.warmup, key, positions, steps=args.burnin,
+        settle=min(1000, args.burnin // 5), step_size=step,
         hot_beta=args.hot_beta, tune_hot_beta=tuned)
     state, tuning, _ = warmup
     warmup_seconds = elapsed
@@ -140,12 +140,15 @@ def run_pt(sampler, key, positions, tuned, step, args, seconds):
     history, measured = [], []
     sweeps = 0
 
-    for budget in seconds:
-        while sweeps < SCORE_COUNT or elapsed < budget:
+    for end in checkpoints:
+        minimum = SCORE_COUNT if args.matched_runtime else end
+        budget = end if args.matched_runtime else 0.0
+        while sweeps < minimum or elapsed < budget:
+            steps = PT_CHUNK if args.matched_runtime else minimum - sweeps
             (state, trace), duration = time_call(
-                sampler.sample, state, tuning, PT_CHUNK)
+                sampler.sample, state, tuning, steps)
             history.append(np.asarray(trace['positions'])[:, 0])
-            sweeps += PT_CHUNK
+            sweeps += steps
             elapsed += duration
 
         cold = np.concatenate(history)
@@ -156,24 +159,69 @@ def run_pt(sampler, key, positions, tuned, step, args, seconds):
     return measured
 
 
-def run_tpis(sampler, key, x, u, seconds):
+def run_tpis(sampler, key, x, u, args, explore_steps, checkpoints):
     explore, advance = sampler
     (state, ancestors), elapsed = time_call(explore, key, x, u)
+
+    if not args.matched_runtime and args.burnin > explore_steps:
+        remaining = args.burnin - explore_steps
+        state, duration = time_call(advance, state, remaining)
+        elapsed += duration
+
     warmup_seconds = elapsed
     settings = {'ancestors': int(ancestors)}
     measured = []
     sweeps = 0
 
-    for budget in seconds:
-        while sweeps == 0 or elapsed < budget:
-            state, duration = time_call(advance, state)
+    for end in checkpoints:
+        minimum = 1 if args.matched_runtime else end
+        budget = end if args.matched_runtime else 0.0
+        while sweeps < minimum or elapsed < budget:
+            steps = TPIS_CHUNK if args.matched_runtime else minimum - sweeps
+            state, duration = time_call(advance, state, steps)
             elapsed += duration
-            sweeps += TPIS_CHUNK
+            sweeps += steps
 
         measured.append((np.asarray(state[1]), elapsed, warmup_seconds,
                          sweeps, settings))
 
     return measured
+
+
+def prepare_checkpoints(run, rng, name, args):
+    if args.matched_runtime:
+        checkpoints = [0.0]
+    else:
+        halfway = max(SCORE_COUNT, (args.sampling + 1) // 2)
+        checkpoints = sorted({SCORE_COUNT, halfway, args.sampling})
+
+    print(f'{name}: compiling sampler kernels', flush=True)
+    pilot = {}
+
+    for i, method in enumerate(METHODS):
+        key = jax.random.fold_in(rng, 10000 + i)
+        compile_points = checkpoints
+        if not args.matched_runtime and method in METHODS[2:]:
+            compile_points = [1]
+        run(method, 0, key, compile_points)
+
+        if args.matched_runtime:
+            times = []
+            for rep in range(min(args.repeats, 3)):
+                key = jax.random.fold_in(rng, 11000 + 4 * rep + i)
+                times.append(run(method, rep, key, checkpoints)[0][1])
+
+            pilot[method] = times
+            print(f'{name}: {method} pilot {np.median(times):.3f} s',
+                  flush=True)
+
+    if args.matched_runtime:
+        base = 1.15 * max(np.median(t) for t in pilot.values())
+        checkpoints = [float(base * m) for m in args.budget_multipliers]
+
+    kind = 'time budgets (s)' if args.matched_runtime else 'sampling sweeps'
+    print(f'{name}: {kind} {np.round(checkpoints, 3)}', flush=True)
+    return checkpoints, pilot
 
 
 def run_target(name, args, output):
@@ -202,46 +250,31 @@ def run_target(name, args, output):
         pt = PTMAKLABCSS2(log_density)
         clip, initial_step = lambda x: x, 0.3
 
-    tpis = {method: make_tpis(log_density, method[5:], name, explore,
-                             TPIS_CHUNK, step, weight, beta, clip)
+    tpis = {method: make_tpis(log_density, method[5:], name, explore, step,
+                             weight, beta, clip)
             for method in METHODS[2:]}
     rng = jax.random.key(seed)
 
-    def run(method, index, key, seconds):
+    def run(method, index, key, checkpoints):
         if method in METHODS[:2]:
             tuned = method == METHODS[1]
             return run_pt(pt, key, pt_starts[index], tuned, initial_step,
-                          args, seconds)
+                          args, checkpoints)
 
         return run_tpis(tpis[method], key, positions[index], tangents[index],
-                        seconds)
+                        args, explore, checkpoints)
 
-    print(f'{name}: compiling and timing pilots', flush=True)
-    pilot = {}
-
-    for i, method in enumerate(METHODS):
-        key = jax.random.fold_in(rng, 10000 + i)
-        run(method, 0, key, [0.0])
-        times = []
-
-        for rep in range(min(args.repeats, 3)):
-            key = jax.random.fold_in(rng, 11000 + 4 * rep + i)
-            times.append(run(method, rep, key, [0.0])[0][1])
-
-        pilot[method] = times
-        print(f'{name}: {method} pilot {np.median(times):.3f} s',
-              flush=True)
-
-    base = 1.15 * max(np.median(t) for t in pilot.values())
-    checkpoints = [float(base * m) for m in args.budget_multipliers]
+    checkpoints, pilot = prepare_checkpoints(run, rng, name, args)
     rows, final = [], {method: [] for method in METHODS}
-    print(f'{name}: budgets {np.round(checkpoints, 3)} s', flush=True)
 
     for rep in range(args.repeats):
         for method in np.roll(METHODS, rep % len(METHODS)):
             key = jax.random.fold_in(rng, 4 * rep + METHODS.index(method))
             measurements = run(method, rep, key, checkpoints)
             final[method].append(measurements[-1][0])
+            burnin = args.burnin
+            if args.matched_runtime and method in METHODS[2:]:
+                burnin = explore
 
             for j, (draws, elapsed, warmup, sweeps, tuning) in enumerate(
                     measurements):
@@ -249,10 +282,14 @@ def run_target(name, args, output):
                 metrics = evaluate(draws) if finite else {}
                 finite = finite and all(np.isfinite(list(metrics.values())))
                 row = {'repetition': rep + 1, 'method': str(method),
-                       'checkpoint': j + 1, 'budget_seconds': checkpoints[j],
+                       'checkpoint': j + 1, 'burnin_steps': burnin,
                        'elapsed_seconds': elapsed, 'warmup_seconds': warmup,
+                       'sampling_seconds': elapsed - warmup,
                        'cold_sweeps': sweeps, 'finite': finite,
                        **tuning, **(metrics if finite else {})}
+                if args.matched_runtime:
+                    row['budget_seconds'] = checkpoints[j]
+
                 rows.append(row)
 
         print(f'{name}: repetition {rep + 1}/{args.repeats}', flush=True)
@@ -269,7 +306,10 @@ def run_target(name, args, output):
                         **{str(k): np.stack(v) for k, v in final.items()})
     metadata = {'target': name, 'seed': seed, 'repeats': args.repeats,
                 'particles': SCORE_COUNT, 'replicas': REPLICAS,
-                'pt_warmup': args.pt_warmup, 'pt_initial_step': initial_step,
+                'schedule': 'runtime' if args.matched_runtime else 'iteration',
+                'pt_warmup': args.burnin, 'pt_initial_step': initial_step,
+                'tpis_burnin': (explore if args.matched_runtime else
+                                args.burnin),
                 'pt_initial_hot_beta': args.hot_beta,
                 'checkpoints': checkpoints, 'pilot_seconds': pilot,
                 'explore_steps': explore, 'tpis_step': step,
@@ -287,22 +327,37 @@ def main():
     parser.add_argument('--target', choices=TARGETS, action='append')
     parser.add_argument('--seed', default=20261202, type=int)
     parser.add_argument('--repeats', default=30, type=int)
-    parser.add_argument('--pt-warmup', default=10_000, type=int)
+    parser.add_argument('--burnin', '--pt-warmup', type=int)
+    parser.add_argument('--sampling', type=int)
+    parser.add_argument('--matched-runtime', action='store_true')
     parser.add_argument('--hot-beta', default=0.05, type=float)
     parser.add_argument('--budget-multipliers', default=(1, 1.5, 2.0),
                         type=float, nargs='+')
     args = parser.parse_args()
 
+    if args.burnin is None:
+        args.burnin = 10_000 if args.matched_runtime else 3_000
+    if args.matched_runtime and args.sampling is not None:
+        parser.error('Use --sampling with the fixed-iteration schedule')
+    if args.sampling is None:
+        args.sampling = 5_000
+
+    names = list(dict.fromkeys(args.target or TARGETS))
     m = args.budget_multipliers
-    if not (1 <= args.repeats <= 30 and args.pt_warmup >= 10
+    if not (1 <= args.repeats <= 30 and args.burnin >= 10
             and 1e-4 <= args.hot_beta < .9 and m[0] >= 1
             and np.isfinite(m).all() and (np.diff(m) > 0).all()):
         parser.error('Invalid repetition count, PT setup or time budgets')
+    if not args.matched_runtime:
+        if args.burnin < max(TARGETS[n][1] for n in names):
+            parser.error('Burn-in must cover the full TPIS hot phase')
+        if args.sampling < SCORE_COUNT:
+            parser.error(f'Sampling must be at least {SCORE_COUNT}')
 
     jax.config.update('jax_enable_x64', True)
     args.output.mkdir(parents=True, exist_ok=False)
 
-    for name in dict.fromkeys(args.target or TARGETS):
+    for name in names:
         run_target(name, args, args.output)
 
 

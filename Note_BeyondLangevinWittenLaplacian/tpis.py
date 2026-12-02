@@ -10,7 +10,7 @@ def systematic_resample(key, log_weights):
     return jnp.searchsorted(cumulative, points / cumulative.size, side='right')
 
 
-def make_tpis(log_density, variant, target, explore_steps, chunk, step,
+def make_tpis(log_density, variant, target, explore_steps, step,
               weight_step, beta, clip):
     """ Build compiled exploration and cold chunks for a released target.
 
@@ -22,8 +22,8 @@ def make_tpis(log_density, variant, target, explore_steps, chunk, step,
             Exponential or Feynman--Kac particle weights.
         target : str
             Target key selecting the update order in the released script.
-        explore_steps, chunk : int
-            Lengths of the hot phase and of one timed cold block.
+        explore_steps : int
+            Length of the hot phase.
         step, weight_step, beta : float
             Euler and reaction steps in cold-potential units and relative
             exploratory inverse temperature.
@@ -95,7 +95,7 @@ def make_tpis(log_density, variant, target, explore_steps, chunk, step,
         return key, move(x, noise, 1.0)
 
     @jax.jit
-    def advance(state):
-        return jax.lax.fori_loop(0, chunk, cold_step, state)
+    def advance(state, steps):
+        return jax.lax.fori_loop(0, steps, cold_step, state)
 
     return explore, advance

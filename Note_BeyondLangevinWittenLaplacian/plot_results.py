@@ -29,6 +29,7 @@ def summarize(directory):
         rows = list(csv.DictReader(f))
 
     repeats = info['repeats']
+    fixed = info.get('schedule', 'runtime') == 'iteration'
     rng = np.random.default_rng(info['seed'] + 3)
     resamples = rng.integers(repeats, size=(5000, repeats))
     keys = ('sliced_w1', 'mass_tv', 'median_energy', 'below_minus_12',
@@ -36,7 +37,7 @@ def summarize(directory):
     metrics = [key for key in keys if key in rows[0]]
     groups = {}
 
-    for checkpoint, budget in enumerate(info['checkpoints'], 1):
+    for checkpoint, endpoint in enumerate(info['checkpoints'], 1):
         current = {method: sorted(
             (r for r in rows if r['method'] == method
              and int(r['checkpoint']) == checkpoint),
@@ -49,13 +50,25 @@ def summarize(directory):
                 raise ValueError(f'Missing or duplicate rows for {method}')
 
             seconds = np.array([float(r['elapsed_seconds']) for r in group])
+            burnin = np.array([float(r['warmup_seconds']) for r in group])
+            sampling = np.array([float(r.get('sampling_seconds')
+                                       or seconds[i] - burnin[i])
+                                 for i, r in enumerate(group)])
             ok = np.array([r['finite'] == 'True' for r in group])
             result = {'median_seconds': float(np.median(seconds)),
-                      'relative_overrun': float(np.median(seconds) / budget
-                                                - 1),
+                      'median_burnin_seconds': float(np.median(burnin)),
+                      'median_sampling_seconds': float(np.median(sampling)),
+                      'burnin_seconds_iqr': np.quantile(
+                          burnin, [.25, .75]).tolist(),
+                      'sampling_seconds_iqr': np.quantile(
+                          sampling, [.25, .75]).tolist(),
                       'finite_runs': int(ok.sum()),
                       'median_cold_sweeps': float(np.median(
                           [int(r['cold_sweeps']) for r in group]))}
+
+            if not fixed:
+                relative = result['median_seconds'] / endpoint
+                result['relative_overrun'] = relative - 1
 
             for key in ('hot_beta', 'final_step', 'ancestors'):
                 if group[0].get(key):
@@ -103,7 +116,8 @@ def summarize(directory):
 
             summary[method] = result
 
-        groups[checkpoint] = {'budget_seconds': budget, 'methods': summary}
+        unit = 'sampling_iterations' if fixed else 'budget_seconds'
+        groups[checkpoint] = {unit: endpoint, 'methods': summary}
 
     return {'metadata': info, 'checkpoints': groups}
 
@@ -126,6 +140,73 @@ def draw_curve(ax, summary, metric):
             ax.plot(t, mean, label=method, marker='o', ms=3.5, color=color)
             ax.fill_between(t, lo, hi, color=color, alpha=0.13)
 
+    if summary['metadata'].get('schedule') == 'iteration':
+        ax.set_xscale('log')
+
+
+def write_report(summaries, output):
+    lines = [
+        '# Benchmark report', '',
+        'TPIS burn-in includes hot exploration and any remaining burn-in '
+        'at the cold temperature. PT-MAKLA burn-in includes adaptation '
+        'and settling. Compilation, diagnostics and file output are '
+        'outside the timed blocks.', '',
+    ]
+
+    for name, summary in summaries.items():
+        info = summary['metadata']
+        final = list(summary['checkpoints'].values())[-1]
+        fixed = info.get('schedule') == 'iteration'
+        lines.extend([f'## {NAMES[name]}', ''])
+        if fixed:
+            count = final['sampling_iterations']
+            burnin_steps = info['pt_warmup']
+            lines.append(f'{info["repeats"]} paired runs, {burnin_steps:,}'
+                         f' burn-in iterations and {count:,} sampling'
+                         ' iterations per method.')
+        else:
+            budget = final['budget_seconds']
+            lines.append(f'{info["repeats"]} paired runs with a final time'
+                         f' budget of {budget:.3f} s.')
+
+        lines.extend([
+            'Times are median CPU wall-clock seconds over repetitions. '
+            'Total is the median of the per-run totals.', '',
+            '| Method | Burn-in (s) | Sampling (s) | Total (s) | Finite |',
+            '| --- | ---: | ---: | ---: | ---: |'])
+        for method, values in final['methods'].items():
+            burnin = values['median_burnin_seconds']
+            sampling = values['median_sampling_seconds']
+            total = values['median_seconds']
+            finite = f'{values["finite_runs"]}/{info["repeats"]}'
+            lines.append(f'| {method} | {burnin:.3f} | {sampling:.3f} | '
+                         f'{total:.3f} | {finite} |')
+
+        lines.append('')
+        if name == 'lj7':
+            keys = ('median_energy', 'below_minus_12', 'disconnected')
+            labels = 'Mean run median energy | Below −12 | Disconnected'
+        else:
+            keys = ('sliced_w1', 'mass_tv')
+            labels = 'Mean sliced W₁ | Mean mass TV'
+
+        lines.extend([f'| Method | {labels} |',
+                      '| --- |' + ' ---: |' * len(keys)])
+        for method, values in final['methods'].items():
+            fields = []
+            for key in keys:
+                mean = values.get(key, {}).get('mean')
+                if mean is None:
+                    fields.append('—')
+                elif key in ('below_minus_12', 'disconnected'):
+                    fields.append(f'{mean:.2%}')
+                else:
+                    fields.append(f'{mean:.3f}')
+
+            lines.append(f'| {method} | ' + ' | '.join(fields) + ' |')
+        lines.extend(['', ''])
+
+    output.write_text('\n'.join(lines).rstrip() + '\n')
 
 def plot_synthetic(summaries, output):
     names = [name for name in TARGETS if name in summaries and name != 'lj7']
@@ -275,6 +356,7 @@ def main():
         plot_lj(args.run / 'lj7', summaries['lj7'], output)
     result = json.dumps(summaries, indent=2, allow_nan=False) + '\n'
     (args.run / 'summary.json').write_text(result)
+    write_report(summaries, args.run / 'report.md')
 
 
 if __name__ == '__main__':
