@@ -312,12 +312,13 @@ def plot_sampling_checkpoints(summaries, output):
         draw_curve(ax, summary, metric, iterations=True)
         tick_indices = np.linspace(0, len(steps) - 1, min(5, len(steps)),
                                    dtype=int)
-        ax.set_xticks([steps[i] for i in tick_indices])
+        ticks = [steps[i] for i in tick_indices]
+        ax.set_xticks(ticks, [f'{tick:,}' for tick in ticks])
         ax.set_title(NAMES[name], loc='left', fontweight='bold')
         if lj_target:
             ax.set(ylabel=r'Fraction with $V<-12$', ylim=(0, 1))
         else:
-            ax.set(ylabel='Mean sliced Wasserstein distance', ylim=(0, None))
+            ax.set(ylabel=r'Mean sliced $W_1$', ylim=(0, None))
 
     for ax in list(axes.flat)[len(names):]:
         ax.set_visible(False)
